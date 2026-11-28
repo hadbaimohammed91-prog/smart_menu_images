@@ -1,4 +1,4 @@
-﻿import os
+import os
 import io
 import re
 import uuid
@@ -115,3 +115,104 @@ def upload(
         "url": result["url"],
         "fileId": result["fileId"]
     }
+
+
+# SMART MENU ORDERS V1
+from datetime import datetime as order_datetime, timezone as order_timezone, timedelta as order_timedelta
+from decimal import Decimal as OrderDecimal, ROUND_HALF_UP as ORDER_ROUND
+from google.cloud.firestore import transactional as order_transactional
+from pydantic import BaseModel as OrderBaseModel, Field as OrderField, StrictInt as OrderStrictInt
+
+class OrderLineInput(OrderBaseModel):
+    id: str = OrderField(min_length=1, max_length=100)
+    quantity: OrderStrictInt = OrderField(ge=1, le=20)
+
+class NewRestaurantOrder(OrderBaseModel):
+    restaurantId: str = OrderField(min_length=1, max_length=80)
+    requestId: str = OrderField(min_length=20, max_length=20)
+    customerName: str = OrderField(min_length=1, max_length=80)
+    phone: str = OrderField(min_length=7, max_length=24)
+    notes: str = OrderField(default='', max_length=300)
+    service: str = OrderField(default='pickup', max_length=20)
+    items: list[OrderLineInput] = OrderField(min_length=1, max_length=20)
+    expectedTotalHalalas: OrderStrictInt = OrderField(ge=1, le=10000000)
+
+
+def order_check_id(restaurant_id, request_id):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', restaurant_id) or not re.fullmatch(r'[A-Za-z0-9]{20}', request_id):
+        raise HTTPException(400, 'Invalid order reference')
+
+
+def order_summary(data, request_id):
+    return {'id': request_id, 'number': request_id[-6:].upper(), 'status': data['status'], 'totalHalalas': data['totalHalalas']}
+
+
+@app.post('/orders')
+def create_restaurant_order(body: NewRestaurantOrder):
+    rid, oid = body.restaurantId, body.requestId
+    order_check_id(rid, oid)
+    name = body.customerName.strip()
+    phone = body.phone.strip()
+    if not name or not re.fullmatch(r'[+0-9\s()-]{7,24}', phone) or not 7 <= len(re.sub(r'\D', '', phone)) <= 15:
+        raise HTTPException(400, 'Invalid customer details')
+    if body.service not in ('pickup', 'dine_in') or len({i.id for i in body.items}) != len(body.items):
+        raise HTTPException(400, 'Invalid order items')
+    rest_ref = db.collection('restaurants').document(rid)
+    menu_ref = db.collection('public_menus').document(rid)
+    order_ref = rest_ref.collection('orders').document(oid)
+    limit_ref = rest_ref.collection('_order_limits').document('minute')
+
+    @order_transactional
+    def save(tx):
+        existing = order_ref.get(transaction=tx)
+        if existing.exists:
+            return order_summary(existing.to_dict(), oid)
+        restaurant = rest_ref.get(transaction=tx).to_dict() or {}
+        menu = menu_ref.get(transaction=tx).to_dict() or {}
+        limit_data = limit_ref.get(transaction=tx).to_dict() or {}
+        now = order_datetime.now(order_timezone.utc)
+        if restaurant.get('active') is not True or menu.get('active') is not True:
+            raise HTTPException(403, 'Restaurant inactive')
+        for record in (restaurant, menu):
+            end = record.get('subscriptionEndsAt')
+            if end is not None and (not isinstance(end, order_datetime) or end <= now):
+                raise HTTPException(403, 'Subscription expired')
+        start = limit_data.get('start')
+        count = limit_data.get('count', 0)
+        if not isinstance(start, order_datetime) or now - start >= order_timedelta(minutes=1):
+            start, count = now, 0
+        if count >= 30:
+            raise HTTPException(429, 'Too many orders, try again shortly')
+        by_id = {str(i.get('id')): i for i in menu.get('items', []) if isinstance(i, dict)}
+        items = []
+        total = 0
+        for requested in body.items:
+            item = by_id.get(requested.id)
+            if not item or item.get('available') is False:
+                raise HTTPException(409, 'Meal no longer available')
+            try:
+                price = int((OrderDecimal(str(item['price'])) * 100).quantize(OrderDecimal('1'), rounding=ORDER_ROUND))
+            except (KeyError, ValueError, ArithmeticError):
+                raise HTTPException(409, 'Invalid meal price')
+            if price <= 0:
+                raise HTTPException(409, 'Invalid meal price')
+            subtotal = price * requested.quantity
+            total += subtotal
+            items.append({'id': requested.id, 'name': str(item.get('name', ''))[:150], 'quantity': requested.quantity, 'unitHalalas': price, 'subtotalHalalas': subtotal})
+        if total != body.expectedTotalHalalas:
+            raise HTTPException(409, 'Menu prices changed')
+        data = {'restaurantId': rid, 'restaurantName': str(restaurant.get('name', '')), 'customerName': name, 'phone': phone, 'notes': body.notes.strip(), 'service': body.service, 'items': items, 'totalHalalas': total, 'status': 'new', 'createdAt': firestore.SERVER_TIMESTAMP, 'updatedAt': firestore.SERVER_TIMESTAMP}
+        tx.create(order_ref, data)
+        tx.set(limit_ref, {'start': start, 'count': count + 1})
+        return order_summary(data, oid)
+
+    return save(db.transaction())
+
+
+@app.get('/orders/{restaurant_id}/{request_id}')
+def restaurant_order_status(restaurant_id: str, request_id: str):
+    order_check_id(restaurant_id, request_id)
+    snap = db.collection('restaurants').document(restaurant_id).collection('orders').document(request_id).get()
+    if not snap.exists:
+        raise HTTPException(404, 'Order not found')
+    return order_summary(snap.to_dict(), request_id)
