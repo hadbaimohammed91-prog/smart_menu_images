@@ -134,6 +134,9 @@ class NewRestaurantOrder(OrderBaseModel):
     phone: str = OrderField(min_length=7, max_length=24)
     notes: str = OrderField(default='', max_length=300)
     service: str = OrderField(default='pickup', max_length=20)
+    deliveryAddress: str = OrderField(default='', max_length=300)
+    latitude: float | None = OrderField(default=None, ge=-90, le=90)
+    longitude: float | None = OrderField(default=None, ge=-180, le=180)
     items: list[OrderLineInput] = OrderField(min_length=1, max_length=20)
     expectedTotalHalalas: OrderStrictInt = OrderField(ge=1, le=10000000)
 
@@ -155,7 +158,7 @@ def create_restaurant_order(body: NewRestaurantOrder):
     phone = body.phone.strip()
     if not name or not re.fullmatch(r'[+0-9\s()-]{7,24}', phone) or not 7 <= len(re.sub(r'\D', '', phone)) <= 15:
         raise HTTPException(400, 'Invalid customer details')
-    if body.service not in ('pickup', 'dine_in') or len({i.id for i in body.items}) != len(body.items):
+    if body.service not in ('pickup', 'dine_in', 'delivery') or len({i.id for i in body.items}) != len(body.items):
         raise HTTPException(400, 'Invalid order items')
     rest_ref = db.collection('restaurants').document(rid)
     menu_ref = db.collection('public_menus').document(rid)
@@ -199,9 +202,36 @@ def create_restaurant_order(body: NewRestaurantOrder):
             subtotal = price * requested.quantity
             total += subtotal
             items.append({'id': requested.id, 'name': str(item.get('name', ''))[:150], 'quantity': requested.quantity, 'unitHalalas': price, 'subtotalHalalas': subtotal})
+        meals_total = total
+        delivery_fee = 0
+
+        if body.service == 'delivery':
+            if restaurant.get('deliveryEnabled') is not True:
+                raise HTTPException(403, 'Delivery unavailable')
+
+            if (body.latitude is None) != (body.longitude is None):
+                raise HTTPException(400, 'Invalid location')
+
+            if not body.deliveryAddress.strip() and body.latitude is None:
+                raise HTTPException(400, 'Delivery location required')
+
+            delivery_fee = restaurant.get('deliveryFeeHalalas', 0)
+
+            if type(delivery_fee) is not int or not 0 <= delivery_fee <= 100000:
+                raise HTTPException(409, 'Invalid delivery fee')
+
+            total += delivery_fee
+
         if total != body.expectedTotalHalalas:
             raise HTTPException(409, 'Menu prices changed')
         data = {'restaurantId': rid, 'restaurantName': str(restaurant.get('name', '')), 'customerName': name, 'phone': phone, 'notes': body.notes.strip(), 'service': body.service, 'items': items, 'totalHalalas': total, 'status': 'new', 'createdAt': firestore.SERVER_TIMESTAMP, 'updatedAt': firestore.SERVER_TIMESTAMP}
+        data.update({
+            'mealsTotalHalalas': meals_total,
+            'deliveryFeeHalalas': delivery_fee,
+            'deliveryAddress': body.deliveryAddress.strip() if body.service == 'delivery' else '',
+            'latitude': body.latitude if body.service == 'delivery' else None,
+            'longitude': body.longitude if body.service == 'delivery' else None
+        })
         tx.create(order_ref, data)
         tx.set(limit_ref, {'start': start, 'count': count + 1})
         return order_summary(data, oid)
@@ -216,3 +246,65 @@ def restaurant_order_status(restaurant_id: str, request_id: str):
     if not snap.exists:
         raise HTTPException(404, 'Order not found')
     return order_summary(snap.to_dict(), request_id)
+
+
+# SMART MENU DELIVERY V1
+
+class DeliverySettings(OrderBaseModel):
+    enabled: bool
+    feeHalalas: OrderStrictInt = OrderField(ge=0, le=100000)
+
+
+@app.get('/delivery/{restaurant_id}')
+def get_delivery(restaurant_id: str):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', restaurant_id):
+        raise HTTPException(400, 'Invalid restaurant ID')
+
+    snap = db.collection('restaurants').document(restaurant_id).get()
+
+    if not snap.exists:
+        raise HTTPException(404, 'Restaurant not found')
+
+    data = snap.to_dict()
+
+    return {
+        'enabled': data.get('active') is True and data.get('deliveryEnabled') is True,
+        'feeHalalas': data.get('deliveryFeeHalalas', 0)
+    }
+
+
+@app.post('/delivery/{restaurant_id}')
+def update_delivery(
+    restaurant_id: str,
+    body: DeliverySettings,
+    authorization: str = Header(default='')
+):
+    if not authorization.startswith('Bearer '):
+        raise HTTPException(401, 'Authentication required')
+
+    try:
+        user = auth.verify_id_token(
+            authorization.split(' ', 1)[1],
+            check_revoked=True
+        )
+    except Exception:
+        raise HTTPException(401, 'Invalid session')
+
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', restaurant_id):
+        raise HTTPException(400, 'Invalid restaurant ID')
+
+    ref = db.collection('restaurants').document(restaurant_id)
+    snap = ref.get()
+
+    if not snap.exists:
+        raise HTTPException(404, 'Restaurant not found')
+
+    if snap.to_dict().get('ownerUid') != user['uid']:
+        raise HTTPException(403, 'Access denied')
+
+    ref.update({
+        'deliveryEnabled': body.enabled,
+        'deliveryFeeHalalas': body.feeHalalas
+    })
+
+    return {'success': True}
