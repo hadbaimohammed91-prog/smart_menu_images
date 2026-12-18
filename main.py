@@ -344,6 +344,7 @@ def driver_orders(rid: str, authorization: str=Header(default='')):
     if (ref.get().to_dict() or {}).get('active') is not True: raise HTTPException(403,'Inactive')
     profile = ref.collection('drivers').document(uid).get().to_dict() or {}
     if profile.get('active') is not True or profile.get('mustChangePassword') is True: raise HTTPException(403,'Denied')
+    ref.collection('drivers').document(uid).update({'lastSeenAt':firestore.SERVER_TIMESTAMP})
     result=[]
     for status in ('ready','delivering','arrived','completed'):
         query=ref.collection('orders').where('status','==',status)
@@ -409,6 +410,7 @@ def driver_profile_v3(authorization: str=Header(default='')):
 class DriverV4Create(OrderBaseModel):
     username: str = OrderField(min_length=3,max_length=32)
     name: str = OrderField(min_length=1,max_length=80)
+    password: str | None = OrderField(default=None,min_length=12,max_length=128)
 
 class DriverV4Password(OrderBaseModel):
     password: str = OrderField(min_length=12,max_length=128)
@@ -425,7 +427,7 @@ def driver_v4_create(rid: str, body: DriverV4Create, authorization: str=Header(d
     if not re.fullmatch(r'[a-z0-9_]{3,32}',username) or not body.name.strip():
         raise HTTPException(400,'Invalid username')
     email = f'driver.{rid.lower()}.{username}@smart-menu.invalid'
-    temporary = secrets.token_urlsafe(18)
+    temporary = body.password or secrets.token_urlsafe(18)
     try:
         user = auth.create_user(email=email,password=temporary)
     except auth.EmailAlreadyExistsError:
@@ -606,3 +608,75 @@ def send_driver_push(ref, uid, oid):
     if token.get('restaurantId') != ref.id or not token.get('token'):
         return
     messaging.send(messaging.Message(token=token['token'], notification=messaging.Notification(title='طلب توصيل جديد',body=str(rest.get('name') or 'سمارت منيو')), data={'restaurantId':ref.id,'driverUid':uid,'orderId':oid}, android=messaging.AndroidConfig(priority='high',notification=messaging.AndroidNotification(sound='default',tag=oid))))
+
+
+# V6.1 owner-scoped account administration
+class DriverResetRequest(OrderBaseModel):
+    username: str = OrderField(min_length=3,max_length=32)
+
+class DriverManage(OrderBaseModel):
+    action: str
+    password: str | None = OrderField(default=None,min_length=12,max_length=128)
+
+
+def owner_driver_ref(rid, authorization):
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    rest = ref.get().to_dict() or {}
+    if rest.get('ownerUid') != uid or rest.get('active') is not True:
+        raise HTTPException(403, 'Denied')
+    return ref
+
+@app.get('/v61/owner/{rid}/drivers')
+def owner_driver_list(rid: str, authorization: str=Header(default='')):
+    ref = owner_driver_ref(rid, authorization)
+    counts = {}
+    for status in ('ready','delivering','arrived'):
+        for snap in ref.collection('orders').where('status','==',status).stream():
+            d = snap.to_dict() or {}
+            if d.get('driverUid'):
+                counts[d['driverUid']] = counts.get(d['driverUid'],0)+1
+    result = []
+    for snap in ref.collection('drivers').stream():
+        d = snap.to_dict() or {}
+        seen = d.get('lastSeenAt')
+        online = bool(seen and (order_datetime.now(order_timezone.utc)-seen).total_seconds()<60)
+        result.append({'uid':snap.id,'name':d.get('name',''),'username':d.get('username',''),'active':d.get('active') is True,'online':online,'pendingReset':bool(d.get('resetRequestedAt')),'orders':counts.get(snap.id,0)})
+    return result
+
+@app.post('/v61/owner/{rid}/drivers/{did}')
+def owner_driver_manage(rid: str, did: str, body: DriverManage, authorization: str=Header(default='')):
+    ref = owner_driver_ref(rid, authorization)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',did):
+        raise HTTPException(400,'Invalid driver')
+    profile = ref.collection('drivers').document(did)
+    d = profile.get().to_dict() or {}
+    if not d:
+        raise HTTPException(404,'Not found')
+    if body.action == 'reset' and body.password:
+        auth.update_user(did,password=body.password)
+        auth.revoke_refresh_tokens(did)
+        profile.update({'mustChangePassword':True,'resetRequestedAt':firestore.DELETE_FIELD})
+    elif body.action in ('disable','enable'):
+        active = body.action == 'enable'
+        if not active:
+            for status in ('ready','delivering','arrived'):
+                if any(ref.collection('orders').where('status','==',status).where('driverUid','==',did).limit(1).stream()):
+                    raise HTTPException(409,'Driver has active orders')
+        auth.update_user(did,disabled=not active)
+        auth.revoke_refresh_tokens(did)
+        profile.update({'active':active})
+    else:
+        raise HTTPException(400,'Invalid action')
+    return {'success':True}
+
+@app.post('/v61/drivers/{rid}/reset-request')
+def driver_reset_request(rid: str, body: DriverResetRequest):
+    ref = driver_rest(rid)
+    username = body.username.strip().lower()
+    if re.fullmatch(r'[a-z0-9_]{3,32}',username) and (ref.get().to_dict() or {}).get('active') is True:
+        for snap in ref.collection('drivers').where('username','==',username).limit(1).stream():
+            d = snap.to_dict() or {}
+            if d.get('active') is True and not d.get('resetRequestedAt'):
+                snap.reference.update({'resetRequestedAt':firestore.SERVER_TIMESTAMP})
+    return {'success':True}
