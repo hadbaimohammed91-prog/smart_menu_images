@@ -23,6 +23,7 @@ Image.MAX_IMAGE_PIXELS = 20000000
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://smart-menu-hadbai.web.app"],
+    allow_origin_regex=r"^http://(?:localhost|127\.0\.0\.1):[0-9]+$",
     allow_methods=["GET", "POST"],
     allow_headers=["Authorization", "Content-Type"],
 )
@@ -345,11 +346,12 @@ def driver_orders(rid: str, authorization: str=Header(default='')):
         for snap in query.stream():
             d=snap.to_dict()
             if d.get('service')!='delivery' or (d.get('driverUid') and d['driverUid']!=uid): continue
-            item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'accepted':d.get('driverUid')==uid and bool(d.get('driverAcceptedAt')),'totalHalalas':d.get('totalHalalas')}
+            item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'accepted':d.get('driverUid')==uid and bool(d.get('driverAcceptedAt')),'createdAt':d['createdAt'].isoformat() if d.get('createdAt') else None,'deliveredAt':d['deliveredAt'].isoformat() if d.get('deliveredAt') else None}
             if item['assigned'] and status!='completed':
                 item.update({k:d.get(k) for k in ('latitude','longitude','deliveryAddress')})
                 if status=='arrived': item['phone']=d.get('phone')
             result.append(item)
+    result.sort(key=lambda x: x.get('deliveredAt') or x.get('createdAt') or '', reverse=True)
     return result
 
 @app.post('/v2/drivers/{rid}/orders/{oid}')
