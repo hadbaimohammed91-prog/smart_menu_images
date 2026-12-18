@@ -149,7 +149,7 @@ def order_check_id(restaurant_id, request_id):
 
 
 def order_summary(data, request_id):
-    return {'id': request_id, 'number': request_id[-6:].upper(), 'status': data['status'], 'totalHalalas': data['totalHalalas']}
+    return {'id': request_id, 'number': str(data.get('orderNumber') or request_id[-6:].upper()), 'status': data['status'], 'totalHalalas': data['totalHalalas']}
 
 
 @app.post('/orders')
@@ -166,6 +166,7 @@ def create_restaurant_order(body: NewRestaurantOrder):
     menu_ref = db.collection('public_menus').document(rid)
     order_ref = rest_ref.collection('orders').document(oid)
     limit_ref = rest_ref.collection('_order_limits').document('minute')
+    sequence_ref = rest_ref.collection('_order_limits').document('sequence_v5')
 
     @order_transactional
     def save(tx):
@@ -175,6 +176,8 @@ def create_restaurant_order(body: NewRestaurantOrder):
         restaurant = rest_ref.get(transaction=tx).to_dict() or {}
         menu = menu_ref.get(transaction=tx).to_dict() or {}
         limit_data = limit_ref.get(transaction=tx).to_dict() or {}
+        sequence = sequence_ref.get(transaction=tx).to_dict() or {}
+        number = int(sequence.get("last", 0)) + 1
         now = order_datetime.now(order_timezone.utc)
         if restaurant.get('active') is not True or menu.get('active') is not True:
             raise HTTPException(403, 'Restaurant inactive')
@@ -234,7 +237,9 @@ def create_restaurant_order(body: NewRestaurantOrder):
             'latitude': body.latitude if body.service == 'delivery' else None,
             'longitude': body.longitude if body.service == 'delivery' else None
         })
+        data["orderNumber"] = number
         tx.create(order_ref, data)
+        tx.set(sequence_ref, {"last": number})
         tx.set(limit_ref, {'start': start, 'count': count + 1})
         return order_summary(data, oid)
 
@@ -347,6 +352,7 @@ def driver_orders(rid: str, authorization: str=Header(default='')):
             d=snap.to_dict()
             if d.get('service')!='delivery' or (d.get('driverUid') and d['driverUid']!=uid): continue
             item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'accepted':d.get('driverUid')==uid and bool(d.get('driverAcceptedAt')),'createdAt':d['createdAt'].isoformat() if d.get('createdAt') else None,'deliveredAt':d['deliveredAt'].isoformat() if d.get('deliveredAt') else None}
+            item.update({k: d.get(k) for k in ('orderNumber','items','totalHalalas','mealsTotalHalalas','deliveryFeeHalalas')})
             if item['assigned'] and status!='completed':
                 item.update({k:d.get(k) for k in ('latitude','longitude','deliveryAddress')})
                 if status=='arrived': item['phone']=d.get('phone')
