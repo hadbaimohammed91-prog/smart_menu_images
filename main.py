@@ -308,3 +308,259 @@ def update_delivery(
     })
 
     return {'success': True}
+
+
+# Append to main.py; uses existing Firebase initialization.
+class DriverRegistration(OrderBaseModel):
+    email: str = OrderField(min_length=5,max_length=254)
+    name: str = OrderField(min_length=1,max_length=80)
+
+class DriverAction(OrderBaseModel):
+    action: str
+    latitude: float | None = OrderField(default=None,ge=-90,le=90)
+    longitude: float | None = OrderField(default=None,ge=-180,le=180)
+
+def driver_uid(authorization):
+    try:
+        if not authorization.startswith('Bearer '): raise ValueError()
+        return auth.verify_id_token(authorization[7:],check_revoked=True)['uid']
+    except Exception:
+        raise HTTPException(401,'Invalid session')
+
+def driver_rest(rid):
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',rid): raise HTTPException(400,'Invalid restaurant')
+    return db.collection('restaurants').document(rid)
+
+@app.get('/v2/drivers/{rid}/orders')
+def driver_orders(rid: str, authorization: str=Header(default='')):
+    uid=driver_uid(authorization); ref=driver_rest(rid)
+    if (ref.get().to_dict() or {}).get('active') is not True: raise HTTPException(403,'Inactive')
+    profile = ref.collection('drivers').document(uid).get().to_dict() or {}
+    if profile.get('active') is not True or profile.get('mustChangePassword') is True: raise HTTPException(403,'Denied')
+    result=[]
+    for status in ('ready','delivering','arrived','completed'):
+        query=ref.collection('orders').where('status','==',status)
+        if status!='ready': query=query.where('driverUid','==',uid)
+        for snap in query.stream():
+            d=snap.to_dict()
+            if d.get('service')!='delivery' or (d.get('driverUid') and d['driverUid']!=uid): continue
+            item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'totalHalalas':d.get('totalHalalas')}
+            if item['assigned'] and status!='completed':
+                item.update({k:d.get(k) for k in ('latitude','longitude','deliveryAddress')})
+                if status=='arrived': item['phone']=d.get('phone')
+            result.append(item)
+    return result
+
+@app.post('/v2/drivers/{rid}/orders/{oid}')
+def driver_action(rid: str, oid: str, body: DriverAction, authorization: str=Header(default='')):
+    uid=driver_uid(authorization); order_check_id(rid,oid); ref=driver_rest(rid)
+    order=ref.collection('orders').document(oid); driver=ref.collection('drivers').document(uid)
+    @order_transactional
+    def apply(tx):
+        rest=ref.get(transaction=tx).to_dict() or {}; profile=driver.get(transaction=tx).to_dict() or {}; d=order.get(transaction=tx).to_dict() or {}
+        if rest.get('active') is not True or profile.get('active') is not True or profile.get('mustChangePassword') is True: raise HTTPException(403,'Denied')
+        if d.get('service')!='delivery': raise HTTPException(404,'Not found')
+        a=body.action; status=d.get('status'); assigned=d.get('driverUid'); patch={'updatedAt':firestore.SERVER_TIMESTAMP}
+        if a=='accept' and status=='ready' and assigned in (None, '', uid) and not d.get('driverAcceptedAt'):
+            patch.update(driverUid=uid,driverName=profile['name'],driverAcceptedAt=firestore.SERVER_TIMESTAMP)
+        elif a=='reject' and status=='ready' and assigned==uid:
+            patch.update(
+                driverUid=firestore.DELETE_FIELD,
+                driverName=firestore.DELETE_FIELD,
+                driverAcceptedAt=firestore.DELETE_FIELD)
+        elif assigned!=uid: raise HTTPException(409,'Unavailable')
+        elif a=='start' and status=='ready' and d.get('driverAcceptedAt'): patch.update(status='delivering',deliveryStartedAt=firestore.SERVER_TIMESTAMP)
+        elif a=='location' and status in ('delivering','arrived') and body.latitude is not None and body.longitude is not None:
+            patch.update(driverLatitude=body.latitude,driverLongitude=body.longitude,driverLocationAt=firestore.SERVER_TIMESTAMP)
+        elif a=='arrive' and status=='delivering': patch.update(status='arrived',arrivedAt=firestore.SERVER_TIMESTAMP)
+        elif a=='complete' and status=='arrived': patch.update(status='completed',deliveredAt=firestore.SERVER_TIMESTAMP,driverLatitude=firestore.DELETE_FIELD,driverLongitude=firestore.DELETE_FIELD,driverLocationAt=firestore.DELETE_FIELD)
+        else: raise HTTPException(409,'Invalid transition')
+        tx.update(order,patch); return {'success':True}
+    return apply(db.transaction())
+
+
+# DRIVER_PROFILE_V3
+@app.get('/v2/drivers/me')
+def driver_profile_v3(authorization: str=Header(default='')):
+    uid = driver_uid(authorization)
+    matches = []
+    for snap in db.collection_group('drivers').where('active', '==', True).stream():
+        if snap.id != uid:
+            continue
+        ref = snap.reference.parent.parent
+        if ref is None or ref.parent.id != 'restaurants':
+            continue
+        if (ref.get().to_dict() or {}).get('active') is True:
+            matches.append(ref.id)
+    if len(matches) != 1:
+        raise HTTPException(403, 'Exactly one active restaurant required')
+    return {'restaurantId': matches[0]}
+
+# DRIVER_V4: scoped usernames, server-managed provisioning.
+class DriverV4Create(OrderBaseModel):
+    username: str = OrderField(min_length=3,max_length=32)
+    name: str = OrderField(min_length=1,max_length=80)
+
+class DriverV4Password(OrderBaseModel):
+    password: str = OrderField(min_length=12,max_length=128)
+
+@app.post('/v4/drivers/{rid}/create')
+def driver_v4_create(rid: str, body: DriverV4Create, authorization: str=Header(default='')):
+    import secrets
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    rest = ref.get().to_dict() or {}
+    if rest.get('ownerUid') != uid or rest.get('active') is not True:
+        raise HTTPException(403,'Denied')
+    username = body.username.strip().lower()
+    if not re.fullmatch(r'[a-z0-9_]{3,32}',username) or not body.name.strip():
+        raise HTTPException(400,'Invalid username')
+    email = f'driver.{rid.lower()}.{username}@smart-menu.invalid'
+    temporary = secrets.token_urlsafe(18)
+    try:
+        user = auth.create_user(email=email,password=temporary)
+    except auth.EmailAlreadyExistsError:
+        raise HTTPException(409,'Username already exists')
+    try:
+        ref.collection('drivers').document(user.uid).create({
+            'name':body.name.strip(),'active':True,'mustChangePassword':True,
+            'username':username})
+    except Exception:
+        auth.delete_user(user.uid)
+        raise
+    return {'temporaryPassword':temporary}
+
+@app.get('/v4/drivers/{rid}/profile')
+def driver_v4_profile(rid: str, authorization: str=Header(default='')):
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    p = ref.collection('drivers').document(uid).get().to_dict() or {}
+    if (ref.get().to_dict() or {}).get('active') is not True or p.get('active') is not True:
+        raise HTTPException(403,'Denied')
+    return {'mustChangePassword':p.get('mustChangePassword') is True}
+
+@app.post('/v4/drivers/{rid}/password')
+def driver_v4_password(rid: str, body: DriverV4Password, authorization: str=Header(default='')):
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    profile = ref.collection('drivers').document(uid)
+    if (ref.get().to_dict() or {}).get('active') is not True or (profile.get().to_dict() or {}).get('active') is not True:
+        raise HTTPException(403,'Denied')
+    auth.update_user(uid,password=body.password)
+    auth.revoke_refresh_tokens(uid)
+    profile.update({'mustChangePassword':False})
+    return {'success':True}
+
+
+# OWNER_API_V5
+
+class OwnerV5Action(OrderBaseModel):
+    action: str
+    driverUid: str | None = None
+
+
+@app.get('/v5/owner/{rid}/drivers')
+def owner_v5_drivers(
+    rid: str,
+    authorization: str = Header(default='')
+):
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    rest = ref.get().to_dict() or {}
+
+    if rest.get('ownerUid') != uid or rest.get('active') is not True:
+        raise HTTPException(403, 'Denied')
+
+    result = []
+    for snap in ref.collection('drivers').stream():
+        d = snap.to_dict() or {}
+        if d.get('active') is True:
+            result.append({
+                'uid': snap.id,
+                'name': d.get('name', ''),
+                'username': d.get('username', '')
+            })
+
+    return result
+
+
+@app.post('/v5/owner/{rid}/orders/{oid}')
+def owner_v5_order(
+    rid: str,
+    oid: str,
+    body: OwnerV5Action,
+    authorization: str = Header(default='')
+):
+    uid = driver_uid(authorization)
+    order_check_id(rid, oid)
+    ref = driver_rest(rid)
+    order = ref.collection('orders').document(oid)
+
+    @order_transactional
+    def apply(tx):
+        rest = ref.get(transaction=tx).to_dict() or {}
+
+        if rest.get('ownerUid') != uid or rest.get('active') is not True:
+            raise HTTPException(403, 'Denied')
+
+        snap = order.get(transaction=tx)
+        if not snap.exists:
+            raise HTTPException(404, 'Order not found')
+
+        d = snap.to_dict()
+        status = d.get('status')
+        action = body.action
+        patch = {'updatedAt': firestore.SERVER_TIMESTAMP}
+
+        if action == 'assign':
+            if (
+                status != 'ready'
+                or d.get('service') != 'delivery'
+                or d.get('driverAcceptedAt')
+            ):
+                raise HTTPException(409, 'Cannot assign order')
+
+            did = body.driverUid or ''
+
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', did):
+                raise HTTPException(400, 'Invalid driver')
+
+            profile = (
+                ref.collection('drivers')
+                .document(did)
+                .get(transaction=tx)
+                .to_dict() or {}
+            )
+
+            if profile.get('active') is not True:
+                raise HTTPException(403, 'Inactive driver')
+
+            patch.update({
+                'driverUid': did,
+                'driverName': profile.get('name', ''),
+                'driverAcceptedAt': firestore.DELETE_FIELD
+            })
+
+        else:
+            allowed = {
+                'new': {'accepted', 'rejected'},
+                'accepted': {'preparing', 'rejected'},
+                'preparing': {'ready'},
+                'ready': {'completed'}
+            }
+
+            if action not in allowed.get(status, set()):
+                raise HTTPException(409, 'Invalid transition')
+
+            if action == 'completed' and d.get('service') == 'delivery':
+                raise HTTPException(409, 'Driver must complete delivery')
+
+            patch['status'] = action
+
+            if action == 'completed':
+                patch['completedAt'] = firestore.SERVER_TIMESTAMP
+
+        tx.update(order, patch)
+        return {'success': True}
+
+    return apply(db.transaction())
