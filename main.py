@@ -8,7 +8,8 @@ import firebase_admin
 from PIL import Image, ImageOps
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from firebase_admin import auth, firestore
+from firebase_admin import auth, firestore, messaging
+import logging
 
 firebase_admin.initialize_app(
     options={"projectId": "smart-menu-hadbai"}
@@ -344,7 +345,7 @@ def driver_orders(rid: str, authorization: str=Header(default='')):
         for snap in query.stream():
             d=snap.to_dict()
             if d.get('service')!='delivery' or (d.get('driverUid') and d['driverUid']!=uid): continue
-            item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'totalHalalas':d.get('totalHalalas')}
+            item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'accepted':d.get('driverUid')==uid and bool(d.get('driverAcceptedAt')),'totalHalalas':d.get('totalHalalas')}
             if item['assigned'] and status!='completed':
                 item.update({k:d.get(k) for k in ('latitude','longitude','deliveryAddress')})
                 if status=='arrived': item['phone']=d.get('phone')
@@ -437,7 +438,7 @@ def driver_v4_profile(rid: str, authorization: str=Header(default='')):
     p = ref.collection('drivers').document(uid).get().to_dict() or {}
     if (ref.get().to_dict() or {}).get('active') is not True or p.get('active') is not True:
         raise HTTPException(403,'Denied')
-    return {'mustChangePassword':p.get('mustChangePassword') is True}
+    return {'mustChangePassword':p.get('mustChangePassword') is True, 'name':p.get('name',''), 'username':p.get('username',''), 'restaurantName':(ref.get().to_dict() or {}).get('name',''), 'restaurantId':rid}
 
 @app.post('/v4/drivers/{rid}/password')
 def driver_v4_password(rid: str, body: DriverV4Password, authorization: str=Header(default='')):
@@ -563,4 +564,37 @@ def owner_v5_order(
         tx.update(order, patch)
         return {'success': True}
 
-    return apply(db.transaction())
+    result = apply(db.transaction())
+    if body.action == 'assign':
+        try:
+            send_driver_push(ref, body.driverUid, oid)
+        except Exception:
+            logging.exception('Driver push failed after assignment')
+    return result
+
+
+
+class DriverPushToken(OrderBaseModel):
+    token: str = OrderField(min_length=20,max_length=4096)
+
+@app.post('/v4/drivers/{rid}/push-token')
+def driver_push_token(rid: str, body: DriverPushToken, authorization: str=Header(default='')):
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    driver = ref.collection('drivers').document(uid)
+    p = driver.get().to_dict() or {}
+    if (ref.get().to_dict() or {}).get('active') is not True or p.get('active') is not True or p.get('mustChangePassword') is True:
+        raise HTTPException(403,'Denied')
+    db.collection('driverPushPrivate').document(uid).set({'restaurantId':rid,'token':body.token,'updatedAt':firestore.SERVER_TIMESTAMP})
+    return {'success':True}
+
+def send_driver_push(ref, uid, oid):
+    rest = ref.get().to_dict() or {}
+    p = ref.collection('drivers').document(uid).get().to_dict() or {}
+    order = ref.collection('orders').document(oid).get().to_dict() or {}
+    if rest.get('active') is not True or p.get('active') is not True or p.get('mustChangePassword') is True or order.get('driverUid') != uid or order.get('status') != 'ready':
+        return
+    token = db.collection('driverPushPrivate').document(uid).get().to_dict() or {}
+    if token.get('restaurantId') != ref.id or not token.get('token'):
+        return
+    messaging.send(messaging.Message(token=token['token'], notification=messaging.Notification(title='طلب توصيل جديد',body=str(rest.get('name') or 'سمارت منيو')), data={'restaurantId':ref.id,'driverUid':uid,'orderId':oid}, android=messaging.AndroidConfig(priority='high',notification=messaging.AndroidNotification(sound='default',tag=oid))))
