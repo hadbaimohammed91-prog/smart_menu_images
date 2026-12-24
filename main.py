@@ -6,7 +6,11 @@ import requests
 import firebase_admin
 
 from PIL import Image, ImageOps
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
+from google.api_core.exceptions import AlreadyExists, FailedPrecondition
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
 from fastapi.middleware.cors import CORSMiddleware
 from firebase_admin import auth, firestore, messaging
 import logging
@@ -415,6 +419,87 @@ class DriverV4Create(OrderBaseModel):
 class DriverV4Password(OrderBaseModel):
     password: str = OrderField(min_length=8,max_length=128)
 
+
+# DRIVER V7: one application for every restaurant. The lookup never receives a
+# password. Firebase Auth still verifies the password and restaurant membership.
+class DriverLoginLookup(OrderBaseModel):
+    username: str = OrderField(min_length=3, max_length=32)
+
+_driver_lookup_lock = Lock()
+_driver_lookup_windows = OrderedDict()
+
+def driver_lookup_limit(request: Request):
+    # Per-process, per-peer limit. In a multi-instance deployment also configure
+    # shared rate limiting at the gateway. Do not trust arbitrary forwarded headers.
+    key = request.client.host if request.client else 'unknown'
+    now = monotonic()
+    with _driver_lookup_lock:
+        while _driver_lookup_windows:
+            first_key, (first_start, _) = next(iter(_driver_lookup_windows.items()))
+            if now - first_start < 60:
+                break
+            _driver_lookup_windows.pop(first_key)
+        start, count = _driver_lookup_windows.get(key, (now, 0))
+        if now - start >= 60:
+            start, count = now, 0
+        if count >= 30:
+            raise HTTPException(429, 'Too many requests')
+        if key not in _driver_lookup_windows and len(_driver_lookup_windows) >= 4096:
+            raise HTTPException(429, 'Too many requests')
+        _driver_lookup_windows[key] = (start, count + 1)
+
+def driver_username_matches(username):
+    # Prefer a collection-group index. For small existing deployments without
+    # that index, fall back to normal collection queries, with a hard scan cap.
+    try:
+        snapshots = list(db.collection_group('drivers').where('username', '==', username).stream())
+    except FailedPrecondition:
+        restaurants = list(db.collection('restaurants').limit(101).stream())
+        if len(restaurants) > 100:
+            raise HTTPException(503, 'Driver username index required')
+        snapshots = []
+        for rest in restaurants:
+            snapshots.extend(rest.reference.collection('drivers').where('username', '==', username).stream())
+    result = []
+    for snap in snapshots:
+        rest = snap.reference.parent.parent
+        if rest is not None and rest.parent.id == 'restaurants' and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', rest.id):
+            result.append((rest, snap))
+    return result
+
+@app.post('/v7/drivers/resolve')
+def driver_v7_resolve(body: DriverLoginLookup, request: Request):
+    driver_lookup_limit(request)
+    username = body.username.strip().lower()
+    if not re.fullmatch(r'[a-z0-9_]{3,32}', username):
+        raise HTTPException(404, 'Driver not found')
+    matches = driver_username_matches(username)
+    if len(matches) > 1:
+        raise HTTPException(409, 'Ambiguous driver username')
+    if len(matches) != 1:
+        raise HTTPException(404, 'Driver not found')
+    ref, snap = matches[0]
+    if (snap.to_dict() or {}).get('active') is not True or (ref.get().to_dict() or {}).get('active') is not True:
+        raise HTTPException(404, 'Driver not found')
+    return {'restaurantId': ref.id}
+
+@app.get('/v7/drivers/session')
+def driver_v7_session(authorization: str=Header(default='')):
+    uid = driver_uid(authorization)
+    user = auth.get_user(uid)
+    identity = re.fullmatch(r'driver\.([a-z0-9_-]{1,80})\.([a-z0-9_]{3,32})@smart-menu\.invalid', user.email or '')
+    if not identity:
+        raise HTTPException(403, 'Denied')
+    rid_lower, username = identity.groups()
+    matches = [(ref, snap) for ref, snap in driver_username_matches(username)
+               if snap.id == uid and ref.id.lower() == rid_lower]
+    if len(matches) != 1:
+        raise HTTPException(403, 'Denied')
+    ref, snap = matches[0]
+    if (snap.to_dict() or {}).get('active') is not True or (ref.get().to_dict() or {}).get('active') is not True:
+        raise HTTPException(403, 'Denied')
+    return {'restaurantId': ref.id}
+
 @app.post('/v4/drivers/{rid}/create')
 def driver_v4_create(rid: str, body: DriverV4Create, authorization: str=Header(default='')):
     import secrets
@@ -428,18 +513,38 @@ def driver_v4_create(rid: str, body: DriverV4Create, authorization: str=Header(d
         raise HTTPException(400,'Invalid username')
     email = f'driver.{rid.lower()}.{username}@smart-menu.invalid'
     temporary = body.password or secrets.token_urlsafe(18)
+    # A document-create reservation serializes new global usernames even when
+    # two different restaurant owners attempt creation concurrently.
+    reservation = db.collection('_driver_username_reservations').document(username)
     try:
-        user = auth.create_user(email=email,password=temporary)
-    except auth.EmailAlreadyExistsError:
-        raise HTTPException(409,'Username already exists')
+        reservation.create({'restaurantId': rid, 'createdAt': firestore.SERVER_TIMESTAMP})
+    except AlreadyExists:
+        raise HTTPException(409, 'Username already exists')
+    keep_reservation = False
     try:
-        ref.collection('drivers').document(user.uid).create({
-            'name':body.name.strip(),'active':True,'mustChangePassword':True,
-            'username':username})
-    except Exception:
-        auth.delete_user(user.uid)
-        raise
-    return {'temporaryPassword':temporary}
+        # Include older accounts that were created before this reservation system.
+        if driver_username_matches(username):
+            raise HTTPException(409, 'Username already exists')
+        try:
+            user = auth.create_user(email=email, password=temporary)
+        except auth.EmailAlreadyExistsError:
+            raise HTTPException(409, 'Username already exists')
+        try:
+            ref.collection('drivers').document(user.uid).create({
+                'name': body.name.strip(), 'active': True, 'mustChangePassword': True,
+                'username': username})
+        except Exception:
+            # If cleanup itself fails, preserve the reservation for manual review.
+            keep_reservation = True
+            auth.delete_user(user.uid)
+            keep_reservation = False
+            raise
+        keep_reservation = True
+        return {'temporaryPassword': temporary}
+    finally:
+        if not keep_reservation:
+            reservation.delete()
+
 
 @app.get('/v4/drivers/{rid}/profile')
 def driver_v4_profile(rid: str, authorization: str=Header(default='')):
