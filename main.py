@@ -410,10 +410,10 @@ def driver_profile_v3(authorization: str=Header(default='')):
 class DriverV4Create(OrderBaseModel):
     username: str = OrderField(min_length=3,max_length=32)
     name: str = OrderField(min_length=1,max_length=80)
-    password: str | None = OrderField(default=None,min_length=12,max_length=128)
+    password: str | None = OrderField(default=None,min_length=8,max_length=128)
 
 class DriverV4Password(OrderBaseModel):
-    password: str = OrderField(min_length=12,max_length=128)
+    password: str = OrderField(min_length=8,max_length=128)
 
 @app.post('/v4/drivers/{rid}/create')
 def driver_v4_create(rid: str, body: DriverV4Create, authorization: str=Header(default='')):
@@ -616,7 +616,7 @@ class DriverResetRequest(OrderBaseModel):
 
 class DriverManage(OrderBaseModel):
     action: str
-    password: str | None = OrderField(default=None,min_length=12,max_length=128)
+    password: str | None = OrderField(default=None,min_length=8,max_length=128)
 
 
 def owner_driver_ref(rid, authorization):
