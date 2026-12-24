@@ -153,7 +153,36 @@ def order_check_id(restaurant_id, request_id):
 
 
 def order_summary(data, request_id):
-    return {'id': request_id, 'number': str(data.get('orderNumber') or request_id[-6:].upper()), 'status': data['status'], 'totalHalalas': data['totalHalalas']}
+    # The unguessable order request ID acts as the tracking credential.
+    # Never expose customer name, phone, delivery address, or driver UID here.
+    status = data['status']
+    result = {
+        'id': request_id, 'number': str(data.get('orderNumber') or request_id[-6:].upper()),
+        'status': status, 'totalHalalas': data['totalHalalas'],
+        'restaurantName': data.get('restaurantName', ''), 'service': data.get('service', 'pickup'),
+        'items': [{k: i.get(k) for k in ('name', 'quantity', 'unitHalalas', 'subtotalHalalas')}
+                  for i in data.get('items', []) if isinstance(i, dict)],
+        'mealsTotalHalalas': data.get('mealsTotalHalalas'),
+        'deliveryFeeHalalas': data.get('deliveryFeeHalalas', 0),
+        'customerMessage': data.get('customerMessage', ''),
+        'prepMinutes': data.get('prepMinutes'),
+        'rating': data.get('rating'), 'driverRating': data.get('driverRating'),
+        'driverName': data.get('driverName') if data.get('service') == 'delivery' else None,
+        'driverAccepted': bool(data.get('driverAcceptedAt')),
+    }
+    for k in ('acceptedAt', 'estimatedReadyAt', 'createdAt'):
+        value = data.get(k)
+        if isinstance(value, order_datetime):
+            result[k] = value.isoformat()
+    if status in ('delivering', 'arrived') and data.get('service') == 'delivery':
+        for k in ('driverLatitude', 'driverLongitude'):
+            value = data.get(k)
+            if isinstance(value, (int, float)):
+                result[k] = value
+        at = data.get('driverLocationAt')
+        if isinstance(at, order_datetime):
+            result['driverLocationAt'] = at.isoformat()
+    return result
 
 
 @app.post('/orders')
@@ -185,6 +214,8 @@ def create_restaurant_order(body: NewRestaurantOrder):
         now = order_datetime.now(order_timezone.utc)
         if restaurant.get('active') is not True or menu.get('active') is not True:
             raise HTTPException(403, 'Restaurant inactive')
+        if restaurant.get('acceptingOrders', True) is not True:
+            raise HTTPException(403, 'Restaurant paused orders')
         for record in (restaurant, menu):
             end = record.get('subscriptionEndsAt')
             if end is not None and (not isinstance(end, order_datetime) or end <= now):
@@ -217,6 +248,11 @@ def create_restaurant_order(body: NewRestaurantOrder):
         if body.service == 'delivery':
             if restaurant.get('deliveryEnabled') is not True:
                 raise HTTPException(403, 'Delivery unavailable')
+            min_delivery = restaurant.get('minDeliveryHalalas', 0)
+            if type(min_delivery) is not int or not 0 <= min_delivery <= 1000000:
+                raise HTTPException(409, 'Invalid delivery minimum')
+            if meals_total < min_delivery:
+                raise HTTPException(400, 'Delivery minimum not met')
 
             if (body.latitude is None) != (body.longitude is None):
                 raise HTTPException(400, 'Invalid location')
@@ -280,7 +316,9 @@ def get_delivery(restaurant_id: str):
 
     return {
         'enabled': data.get('active') is True and data.get('deliveryEnabled') is True,
-        'feeHalalas': data.get('deliveryFeeHalalas', 0)
+        'feeHalalas': data.get('deliveryFeeHalalas', 0),
+        'acceptingOrders': data.get('active') is True and data.get('acceptingOrders', True) is True,
+        'minDeliveryHalalas': data.get('minDeliveryHalalas', 0)
     }
 
 
@@ -321,6 +359,53 @@ def update_delivery(
     return {'success': True}
 
 
+# V8 owner order availability and customer ratings.
+class V8OrderSettings(OrderBaseModel):
+    acceptingOrders: bool
+    minDeliveryHalalas: OrderStrictInt = OrderField(ge=0, le=1000000)
+
+@app.post('/v8/owner/{rid}/order-settings')
+def v8_order_settings(rid: str, body: V8OrderSettings, authorization: str=Header(default='')):
+    uid = driver_uid(authorization)
+    ref = driver_rest(rid)
+    @order_transactional
+    def save(tx):
+        rest = ref.get(transaction=tx).to_dict() or {}
+        if rest.get('ownerUid') != uid or rest.get('active') is not True:
+            raise HTTPException(403, 'Denied')
+        tx.update(ref, {'acceptingOrders': body.acceptingOrders,
+                        'minDeliveryHalalas': body.minDeliveryHalalas})
+        return {'success': True}
+    return save(db.transaction())
+
+class V8CustomerRating(OrderBaseModel):
+    rating: OrderStrictInt = OrderField(ge=1, le=5)
+    driverRating: OrderStrictInt | None = OrderField(default=None, ge=1, le=5)
+
+@app.post('/v8/orders/{rid}/{oid}/rating')
+def v8_customer_rating(rid: str, oid: str, body: V8CustomerRating):
+    order_check_id(rid, oid)
+    ref = db.collection('restaurants').document(rid).collection('orders').document(oid)
+    @order_transactional
+    def save(tx):
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            raise HTTPException(404, 'Order not found')
+        data = snap.to_dict() or {}
+        if data.get('status') != 'completed':
+            raise HTTPException(409, 'Order not completed')
+        if data.get('rating') is not None:
+            return order_summary(data, oid)
+        if body.driverRating is not None and (data.get('service') != 'delivery' or not data.get('driverUid')):
+            raise HTTPException(400, 'Driver rating not applicable')
+        patch = {'rating': body.rating, 'ratingAt': firestore.SERVER_TIMESTAMP}
+        if body.driverRating is not None:
+            patch['driverRating'] = body.driverRating
+        tx.update(ref, patch)
+        return order_summary({**data, **patch}, oid)
+    return save(db.transaction())
+
+
 # Append to main.py; uses existing Firebase initialization.
 class DriverRegistration(OrderBaseModel):
     email: str = OrderField(min_length=5,max_length=254)
@@ -356,6 +441,7 @@ def driver_orders(rid: str, authorization: str=Header(default='')):
         for snap in query.stream():
             d=snap.to_dict()
             if d.get('service')!='delivery' or (d.get('driverUid') and d['driverUid']!=uid): continue
+            if status == 'ready' and uid in (d.get('declinedDriverUids') or []): continue
             item={'id':snap.id,'status':status,'assigned':d.get('driverUid')==uid,'accepted':d.get('driverUid')==uid and bool(d.get('driverAcceptedAt')),'createdAt':d['createdAt'].isoformat() if d.get('createdAt') else None,'deliveredAt':d['deliveredAt'].isoformat() if d.get('deliveredAt') else None}
             item.update({k: d.get(k) for k in ('orderNumber','items','totalHalalas','mealsTotalHalalas','deliveryFeeHalalas')})
             if item['assigned'] and status!='completed':
@@ -375,13 +461,21 @@ def driver_action(rid: str, oid: str, body: DriverAction, authorization: str=Hea
         if rest.get('active') is not True or profile.get('active') is not True or profile.get('mustChangePassword') is True: raise HTTPException(403,'Denied')
         if d.get('service')!='delivery': raise HTTPException(404,'Not found')
         a=body.action; status=d.get('status'); assigned=d.get('driverUid'); patch={'updatedAt':firestore.SERVER_TIMESTAMP}
-        if a=='accept' and status=='ready' and assigned in (None, '', uid) and not d.get('driverAcceptedAt'):
+        declined = d.get('declinedDriverUids') or []
+        if a=='accept' and status=='ready' and assigned in (None, '', uid) and not d.get('driverAcceptedAt') and uid not in declined:
             patch.update(driverUid=uid,driverName=profile['name'],driverAcceptedAt=firestore.SERVER_TIMESTAMP)
-        elif a=='reject' and status=='ready' and assigned==uid:
+        elif a=='reject' and status=='ready' and assigned in (None, '', uid) and not d.get('driverAcceptedAt'):
+            if uid in declined:
+                return {'success':True}
             patch.update(
-                driverUid=firestore.DELETE_FIELD,
-                driverName=firestore.DELETE_FIELD,
-                driverAcceptedAt=firestore.DELETE_FIELD)
+                declinedDriverUids=firestore.ArrayUnion([uid]),
+                lastDriverDeclineName=str(profile.get('name', ''))[:80],
+                lastDriverDeclineAt=firestore.SERVER_TIMESTAMP)
+            if assigned==uid:
+                patch.update(
+                    driverUid=firestore.DELETE_FIELD,
+                    driverName=firestore.DELETE_FIELD,
+                    driverAcceptedAt=firestore.DELETE_FIELD)
         elif assigned!=uid: raise HTTPException(409,'Unavailable')
         elif a=='start' and status=='ready' and d.get('driverAcceptedAt'): patch.update(status='delivering',deliveryStartedAt=firestore.SERVER_TIMESTAMP)
         elif a=='location' and status in ('delivering','arrived') and body.latitude is not None and body.longitude is not None:
@@ -573,6 +667,8 @@ def driver_v4_password(rid: str, body: DriverV4Password, authorization: str=Head
 class OwnerV5Action(OrderBaseModel):
     action: str
     driverUid: str | None = None
+    prepMinutes: OrderStrictInt | None = OrderField(default=None, ge=5, le=180)
+    customerMessage: str | None = OrderField(default=None, max_length=240)
 
 
 @app.get('/v5/owner/{rid}/drivers')
@@ -628,7 +724,12 @@ def owner_v5_order(
         action = body.action
         patch = {'updatedAt': firestore.SERVER_TIMESTAMP}
 
-        if action == 'assign':
+        if body.customerMessage is not None:
+            patch['customerMessage'] = body.customerMessage.strip()
+        if action == 'message':
+            if status in ('completed', 'rejected') or not body.customerMessage or not body.customerMessage.strip():
+                raise HTTPException(409, 'Cannot send message')
+        elif action == 'assign':
             if (
                 status != 'ready'
                 or d.get('service') != 'delivery'
@@ -641,6 +742,8 @@ def owner_v5_order(
             if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', did):
                 raise HTTPException(400, 'Invalid driver')
 
+            if did in (d.get('declinedDriverUids') or []):
+                raise HTTPException(409, 'Driver already declined')
             profile = (
                 ref.collection('drivers')
                 .document(did)
@@ -648,7 +751,7 @@ def owner_v5_order(
                 .to_dict() or {}
             )
 
-            if profile.get('active') is not True:
+            if profile.get('active') is not True or profile.get('mustChangePassword') is True:
                 raise HTTPException(403, 'Inactive driver')
 
             patch.update({
@@ -672,6 +775,11 @@ def owner_v5_order(
                 raise HTTPException(409, 'Driver must complete delivery')
 
             patch['status'] = action
+            if action == 'accepted':
+                patch['acceptedAt'] = firestore.SERVER_TIMESTAMP
+                if body.prepMinutes is not None:
+                    patch['prepMinutes'] = body.prepMinutes
+                    patch['estimatedReadyAt'] = order_datetime.now(order_timezone.utc) + order_timedelta(minutes=body.prepMinutes)
 
             if action == 'completed':
                 patch['completedAt'] = firestore.SERVER_TIMESTAMP
